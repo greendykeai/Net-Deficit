@@ -1,0 +1,821 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="theme-color" content="#0a1628" />
+<meta name="mobile-web-app-capable" content="yes" />
+<title>FuelTrack</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useCallback, useRef } = React;
+
+/* ═══════════════════════════════════════════
+   FUELTRACK — Nutrition + Workout + Body Tracker
+   ═══════════════════════════════════════════ */
+
+const FONT_URL = "https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap";
+
+const todayStr = () => new Date().toISOString().split("T")[0];
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const fmt = (n) => (n == null) ? 0 : Math.round(n);
+const fmt1 = (n) => (n == null) ? "0" : Number(n).toFixed(1);
+const dayLabel = (ds) => new Date(ds + "T12:00:00").toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+const shortDay = (ds) => new Date(ds + "T12:00:00").toLocaleDateString("en-US", { weekday: "short" }).slice(0, 2);
+
+const BURN_RATES = {
+  running: 11, cycling: 8, swimming: 9, walking: 4, hiking: 7,
+  weightlifting: 5, weights: 5, strength: 5, crossfit: 10,
+  yoga: 3, pilates: 4, stretching: 2, boxing: 10, kickboxing: 10,
+  rowing: 8, elliptical: 7, stairmaster: 9, jump_rope: 12,
+  basketball: 8, soccer: 9, tennis: 7, default: 6,
+};
+function estimateBurn(name, min) {
+  const l = (name || "").toLowerCase();
+  for (const [k, r] of Object.entries(BURN_RATES)) { if (l.includes(k)) return Math.round(r * min); }
+  return Math.round(BURN_RATES.default * min);
+}
+
+// ─── Storage (localStorage) ───
+const defDay = () => ({ meals: [], supplements: [], workouts: [] });
+async function loadDay(d) { try { const r = localStorage.getItem(`ft:${d}`); return r ? JSON.parse(r) : defDay(); } catch { return defDay(); } }
+async function saveDay(d, data) { try { localStorage.setItem(`ft:${d}`, JSON.stringify(data)); } catch {} }
+async function loadAllDays() {
+  try {
+    const o = {};
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith("ft:") && k !== "ft:scans" && k !== "ft:apikey") {
+        try { o[k.replace("ft:", "")] = JSON.parse(localStorage.getItem(k)); } catch {}
+      }
+    }
+    return o;
+  } catch { return {}; }
+}
+async function loadScans() { try { const r = localStorage.getItem("ft:scans"); return r ? JSON.parse(r) : []; } catch { return []; } }
+async function saveScans(scans) { try { localStorage.setItem("ft:scans", JSON.stringify(scans)); } catch {} }
+
+// ─── API Key ───
+function getApiKey() { return localStorage.getItem("ft:apikey") || ""; }
+function setApiKey(k) { localStorage.setItem("ft:apikey", k); }
+
+// ─── AI: Nutrition Lookup ───
+async function lookupNutrition(foodText) {
+  const apiKey = getApiKey();
+  if (!apiKey) return { error: true, noKey: true };
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST", headers: { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-20250514", max_tokens: 1000,
+        messages: [{ role: "user", content: `You are a nutrition database. For the following food, return ONLY a JSON object: {"name":"cleaned up name","calories":number,"protein":number,"carbs":number,"fat":number,"fiber":number,"serving":"interpreted serving"}. Be accurate with real USDA-level data. Sum multiple items. No markdown. Food: "${foodText}"` }],
+      }),
+    });
+    const data = await res.json();
+    const t = data.content?.map(b => b.text || "").join("") || "";
+    return JSON.parse(t.replace(/```json|```/g, "").trim());
+  } catch { return null; }
+}
+
+// ─── AI: InBody Scan Reader ───
+async function analyzeInBodyScan(base64Data, mediaType) {
+  const apiKey = getApiKey();
+  if (!apiKey) return null;
+  try {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST", headers: { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
+      body: JSON.stringify({
+        model: "claude-sonnet-4-20250514", max_tokens: 1000,
+        messages: [{ role: "user", content: [
+          { type: "image", source: { type: "base64", media_type: mediaType, data: base64Data } },
+          { type: "text", text: `This is an InBody body composition scan result. Extract all available metrics and return ONLY a JSON object with these fields (use null for any not found): {"weight": number (lbs), "skeletal_muscle_mass": number (lbs), "body_fat_mass": number (lbs), "body_fat_pct": number, "bmi": number, "bmr": number (kcal), "visceral_fat": number, "total_body_water": number (lbs), "protein_mass": number (lbs), "mineral_mass": number (lbs), "segmental_lean": {"right_arm": number, "left_arm": number, "trunk": number, "right_leg": number, "left_leg": number}, "ecw_ratio": number, "score": number}. Return ONLY valid JSON, no markdown, no explanation.` }
+        ] }],
+      }),
+    });
+    const data = await res.json();
+    const t = data.content?.map(b => b.text || "").join("") || "";
+    return JSON.parse(t.replace(/```json|```/g, "").trim());
+  } catch (e) { console.error("Scan analysis failed:", e); return null; }
+}
+
+// ─── CSS ───
+const CSS = `
+@import url('${FONT_URL}');
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#0a1628;--card:#111d32;--card2:#162240;
+  --accent:#4fc3f7;--accent2:#29b6f6;--accent3:#0288d1;
+  --glow:rgba(79,195,247,0.15);--glow2:rgba(79,195,247,0.08);
+  --text:#e0e8f0;--text2:#8da0bb;--text3:#4a6080;
+  --green:#66bb6a;--red:#ef5350;--orange:#ffa726;--purple:#ab47bc;
+  --border:rgba(79,195,247,0.1);--radius:14px;
+}
+body,html{background:var(--bg);color:var(--text);font-family:'Outfit',sans-serif;-webkit-tap-highlight-color:transparent}
+input,textarea,select{font-family:'Outfit',sans-serif}
+@keyframes fadeUp{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
+@keyframes pulse{0%,100%{opacity:.6}50%{opacity:1}}
+@keyframes shimmer{0%{background-position:-200% 0}100%{background-position:200% 0}}
+.fade-up{animation:fadeUp .35s ease both}
+.shimmer{background:linear-gradient(90deg,var(--card) 25%,var(--card2) 50%,var(--card) 75%);background-size:200% 100%;animation:shimmer 1.5s infinite}
+`;
+
+// ─── Components ───
+function Ic({ d, size = 20, color = "var(--accent)", sw = 1.8 }) {
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth={sw} strokeLinecap="round" strokeLinejoin="round"><path d={d} /></svg>;
+}
+const P = {
+  home: "M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-4 0h4",
+  food: "M12 6v6m0 0v6m0-6h6m-6 0H6",
+  bolt: "M13 10V3L4 14h7v7l9-11h-7z",
+  chart: "M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6m6 0h6m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V9a2 2 0 012-2h2a2 2 0 012 2v10",
+  x: "M6 18L18 6M6 6l12 12",
+  check: "M5 13l4 4L19 7",
+  trash: "M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16",
+  pill: "M10.5 1.5H8.25A2.25 2.25 0 006 3.75v16.5a2.25 2.25 0 002.25 2.25h7.5A2.25 2.25 0 0018 20.25V3.75a2.25 2.25 0 00-2.25-2.25H13.5m-3 0V3h3V1.5m-3 0h3m-3 18.75h3",
+  fire: "M17.657 18.657A8 8 0 016.343 7.343S7 9 9 10c0-2 .5-5 2.986-7C14 5 16.09 5.777 17.656 7.343A7.975 7.975 0 0120 13a7.975 7.975 0 01-2.343 5.657z",
+  clock: "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z",
+  arrowL: "M15 19l-7-7 7-7", arrowR: "M9 5l7 7-7 7",
+  sparkle: "M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09zM18.259 8.715L18 9.75l-.259-1.035a3.375 3.375 0 00-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 002.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 002.455 2.456L21.75 6l-1.036.259a3.375 3.375 0 00-2.455 2.456z",
+  camera: "M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z M15 13a3 3 0 11-6 0 3 3 0 016 0z",
+  body: "M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z",
+  upload: "M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12",
+  trendUp: "M13 7h8m0 0v8m0-8l-8 8-4-4-6 6",
+  trendDown: "M13 17h8m0 0V9m0 8l-8-8-4 4-6-6",
+  gear: "M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.066 2.573c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.573 1.066c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.066-2.573c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z M15 12a3 3 0 11-6 0 3 3 0 016 0z",
+};
+
+function Card({ children, style, className = "" }) {
+  return <div className={`fade-up ${className}`} style={{ background: "var(--card)", borderRadius: "var(--radius)", border: "1px solid var(--border)", padding: 18, marginBottom: 14, ...style }}>{children}</div>;
+}
+function Btn({ children, onClick, variant = "primary", style, disabled }) {
+  const v = { primary: { background: "var(--accent)", color: "#0a1628" }, ghost: { background: "var(--glow)", color: "var(--accent)", border: "1px solid var(--border)" }, danger: { background: "rgba(239,83,80,0.15)", color: "var(--red)" } };
+  return <button onClick={onClick} disabled={disabled} style={{ border: "none", borderRadius: 10, padding: "10px 18px", cursor: disabled ? "default" : "pointer", fontFamily: "'Outfit',sans-serif", fontWeight: 600, fontSize: 14, transition: "all .2s", opacity: disabled ? 0.5 : 1, display: "inline-flex", alignItems: "center", gap: 6, justifyContent: "center", ...v[variant], ...style }}>{children}</button>;
+}
+function Inp({ value, onChange, placeholder, type = "text", style, onKeyDown }) {
+  return <input type={type} value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder} onKeyDown={onKeyDown} style={{ background: "var(--card2)", border: "1px solid var(--border)", borderRadius: 10, padding: "10px 14px", color: "var(--text)", fontSize: 14, width: "100%", outline: "none", fontFamily: "'Outfit',sans-serif", ...style }} onFocus={e => e.target.style.borderColor = "var(--accent)"} onBlur={e => e.target.style.borderColor = "rgba(79,195,247,0.1)"} />;
+}
+function TArea({ value, onChange, placeholder }) {
+  return <textarea value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder} rows={3} style={{ background: "var(--card2)", border: "1px solid var(--border)", borderRadius: 10, padding: "10px 14px", color: "var(--text)", fontSize: 14, width: "100%", outline: "none", fontFamily: "'Outfit',sans-serif", resize: "vertical" }} onFocus={e => e.target.style.borderColor = "var(--accent)"} onBlur={e => e.target.style.borderColor = "rgba(79,195,247,0.1)"} />;
+}
+function MacroRing({ label, value, goal, color, unit = "g" }) {
+  const pct = goal > 0 ? Math.min(value / goal, 1) : 0;
+  const r = 30, c = 2 * Math.PI * r;
+  return (
+    <div style={{ textAlign: "center", flex: 1 }}>
+      <svg width="72" height="72" viewBox="0 0 72 72">
+        <circle cx="36" cy="36" r={r} fill="none" stroke="var(--card2)" strokeWidth="5" />
+        <circle cx="36" cy="36" r={r} fill="none" stroke={color} strokeWidth="5" strokeDasharray={`${pct * c} ${c}`} strokeLinecap="round" transform="rotate(-90 36 36)" style={{ transition: "stroke-dasharray .6s ease" }} />
+        <text x="36" y="34" textAnchor="middle" fill="var(--text)" fontSize="13" fontWeight="700">{fmt(value)}</text>
+        <text x="36" y="46" textAnchor="middle" fill="var(--text3)" fontSize="8">{unit}</text>
+      </svg>
+      <div style={{ fontSize: 11, color: "var(--text2)", marginTop: 2, fontWeight: 500 }}>{label}</div>
+    </div>
+  );
+}
+function Modal({ open, onClose, title, children }) {
+  if (!open) return null;
+  return (
+    <div onClick={onClose} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.75)", zIndex: 1000, display: "flex", alignItems: "flex-end", justifyContent: "center" }}>
+      <div onClick={e => e.stopPropagation()} style={{ background: "var(--bg)", borderRadius: "20px 20px 0 0", width: "100%", maxWidth: 480, maxHeight: "88vh", overflow: "auto", padding: "20px 20px 32px", border: "1px solid var(--border)", borderBottom: "none" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 18 }}>
+          <h3 style={{ fontWeight: 700, fontSize: 18 }}>{title}</h3>
+          <div onClick={onClose} style={{ cursor: "pointer", padding: 4 }}><Ic d={P.x} color="var(--text2)" size={18} /></div>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+function BarChart({ data, color, label, height = 90 }) {
+  const max = Math.max(...data.map(d => d.v), 1);
+  return (
+    <div style={{ marginBottom: 4 }}>
+      <div style={{ fontSize: 12, color: "var(--text2)", marginBottom: 8, fontWeight: 600 }}>{label}</div>
+      <div style={{ display: "flex", alignItems: "flex-end", gap: 4, height }}>
+        {data.map((d, i) => (
+          <div key={i} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center" }}>
+            <div style={{ fontSize: 9, color: "var(--text2)", marginBottom: 3, fontFamily: "'JetBrains Mono',monospace" }}>{d.v > 0 ? fmt(d.v) : ""}</div>
+            <div style={{ width: "100%", maxWidth: 32, borderRadius: 5, background: color, opacity: .85, height: `${Math.max((d.v / max) * (height - 24), 3)}px`, transition: "height .5s ease" }} />
+            <div style={{ fontSize: 9, color: "var(--text3)", marginTop: 4 }}>{d.label}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+function EnergyBalance({ caloriesIn, caloriesBurned, bmr }) {
+  const net = caloriesIn - caloriesBurned;
+  const pos = net >= 0;
+  return (
+    <Card style={{ background: "linear-gradient(135deg, var(--card) 0%, var(--card2) 100%)" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
+        <Ic d={P.fire} color="var(--orange)" size={18} />
+        <span style={{ fontWeight: 700, fontSize: 14 }}>Energy Balance</span>
+        {bmr > 0 && <span style={{ fontSize: 10, color: "var(--text3)", marginLeft: "auto" }}>BMR: {fmt(bmr)}</span>}
+      </div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div style={{ textAlign: "center", flex: 1 }}>
+          <div style={{ fontSize: 22, fontWeight: 800, color: "var(--accent)" }}>{fmt(caloriesIn)}</div>
+          <div style={{ fontSize: 11, color: "var(--text2)" }}>consumed</div>
+        </div>
+        <div style={{ fontSize: 20, color: "var(--text3)", fontWeight: 300 }}>&minus;</div>
+        <div style={{ textAlign: "center", flex: 1 }}>
+          <div style={{ fontSize: 22, fontWeight: 800, color: "var(--orange)" }}>{fmt(caloriesBurned)}</div>
+          <div style={{ fontSize: 11, color: "var(--text2)" }}>burned</div>
+        </div>
+        <div style={{ fontSize: 20, color: "var(--text3)", fontWeight: 300 }}>=</div>
+        <div style={{ textAlign: "center", flex: 1 }}>
+          <div style={{ fontSize: 22, fontWeight: 800, color: pos ? "var(--green)" : "var(--red)" }}>{pos ? "+" : ""}{fmt(net)}</div>
+          <div style={{ fontSize: 11, color: "var(--text2)" }}>net cal</div>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+// ─── Metric delta badge ───
+function Delta({ current, previous, unit = "", suffix = "" }) {
+  if (previous == null || current == null) return null;
+  const diff = current - previous;
+  if (Math.abs(diff) < 0.05) return <span style={{ fontSize: 10, color: "var(--text3)" }}>no change</span>;
+  const up = diff > 0;
+  return (
+    <span style={{ fontSize: 10, fontWeight: 600, color: up ? "var(--green)" : "var(--red)", display: "inline-flex", alignItems: "center", gap: 2 }}>
+      <Ic d={up ? P.trendUp : P.trendDown} size={10} color={up ? "var(--green)" : "var(--red)"} sw={2.5} />
+      {up ? "+" : ""}{diff.toFixed(1)}{unit}{suffix}
+    </span>
+  );
+}
+
+// ══════════════════════════════════════════════
+//  MAIN APP
+// ══════════════════════════════════════════════
+function FuelTrack() {
+  const [tab, setTab] = useState("dashboard");
+  const [date, setDate] = useState(todayStr());
+  const [dayData, setDayData] = useState(defDay());
+  const [allDays, setAllDays] = useState({});
+  const [scans, setScans] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  const [mealModal, setMealModal] = useState(false);
+  const [suppModal, setSuppModal] = useState(false);
+  const [workModal, setWorkModal] = useState(false);
+  const [scanModal, setScanModal] = useState(false);
+  const [scanDetailIdx, setScanDetailIdx] = useState(null);
+  const [settingsModal, setSettingsModal] = useState(false);
+
+  const [foodQuery, setFoodQuery] = useState("");
+  const [lookingUp, setLookingUp] = useState(false);
+  const [mealResult, setMealResult] = useState(null);
+  const [suppName, setSuppName] = useState("");
+  const [suppDose, setSuppDose] = useState("");
+  const [exName, setExName] = useState("");
+  const [exDuration, setExDuration] = useState("");
+  const [exNotes, setExNotes] = useState("");
+
+  const [scanAnalyzing, setScanAnalyzing] = useState(false);
+  const [scanResult, setScanResult] = useState(null);
+  const fileInputRef = useRef(null);
+
+  const [apiKeyInput, setApiKeyInput] = useState(getApiKey());
+
+  const goals = { calories: 2200, protein: 160, carbs: 250, fat: 70 };
+
+  useEffect(() => {
+    (async () => {
+      setLoading(true);
+      const [d, a, s] = await Promise.all([loadDay(date), loadAllDays(), loadScans()]);
+      setDayData(d); setAllDays(a); setScans(s);
+      setLoading(false);
+    })();
+  }, [date]);
+
+  const persist = useCallback(async (updated) => {
+    setDayData(updated); await saveDay(date, updated);
+    setAllDays(prev => ({ ...prev, [date]: updated }));
+  }, [date]);
+
+  const totalCals = dayData.meals.reduce((s, m) => s + (m.calories || 0), 0);
+  const totalP = dayData.meals.reduce((s, m) => s + (m.protein || 0), 0);
+  const totalC = dayData.meals.reduce((s, m) => s + (m.carbs || 0), 0);
+  const totalF = dayData.meals.reduce((s, m) => s + (m.fat || 0), 0);
+  const totalBurned = dayData.workouts.reduce((s, w) => s + (w.burned || 0), 0);
+  const totalMin = dayData.workouts.reduce((s, w) => s + (w.duration || 0), 0);
+  const latestScan = scans.length > 0 ? scans[scans.length - 1] : null;
+  const prevScan = scans.length > 1 ? scans[scans.length - 2] : null;
+  const bmr = latestScan?.data?.bmr || 0;
+
+  // ─── Meal ───
+  const handleLookup = async () => {
+    if (!foodQuery.trim()) return;
+    setLookingUp(true); setMealResult(null);
+    const r = await lookupNutrition(foodQuery.trim());
+    setMealResult(r || { error: true }); setLookingUp(false);
+  };
+  const addMeal = async () => {
+    if (!mealResult || mealResult.error) return;
+    await persist({ ...dayData, meals: [...dayData.meals, { id: uid(), ...mealResult, time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }] });
+    setMealModal(false); setFoodQuery(""); setMealResult(null);
+  };
+  const addSupplement = async () => {
+    if (!suppName.trim()) return;
+    await persist({ ...dayData, supplements: [...dayData.supplements, { id: uid(), name: suppName.trim(), dose: suppDose.trim(), time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }] });
+    setSuppModal(false); setSuppName(""); setSuppDose("");
+  };
+  const addWorkout = async () => {
+    if (!exName.trim() || !exDuration) return;
+    const dur = parseInt(exDuration) || 0;
+    await persist({ ...dayData, workouts: [...dayData.workouts, { id: uid(), name: exName.trim(), duration: dur, notes: exNotes.trim(), burned: estimateBurn(exName, dur), time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) }] });
+    setWorkModal(false); setExName(""); setExDuration(""); setExNotes("");
+  };
+
+  // ─── InBody Scan ───
+  const handleScanUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setScanAnalyzing(true); setScanResult(null);
+    const base64 = await new Promise((res, rej) => {
+      const reader = new FileReader();
+      reader.onload = () => res(reader.result.split(",")[1]);
+      reader.onerror = () => rej(new Error("Read failed"));
+      reader.readAsDataURL(file);
+    });
+    const mediaType = file.type || "image/jpeg";
+    const result = await analyzeInBodyScan(base64, mediaType);
+    if (result) {
+      setScanResult(result);
+    } else {
+      setScanResult({ error: true });
+    }
+    setScanAnalyzing(false);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+  const saveScan = async () => {
+    if (!scanResult || scanResult.error) return;
+    const scan = { id: uid(), date: todayStr(), timestamp: new Date().toISOString(), data: scanResult };
+    const updated = [...scans, scan];
+    setScans(updated); await saveScans(updated);
+    setScanModal(false); setScanResult(null);
+  };
+  const removeScan = async (id) => {
+    const updated = scans.filter(s => s.id !== id);
+    setScans(updated); await saveScans(updated);
+    setScanDetailIdx(null);
+  };
+
+  const shiftDate = (dir) => {
+    const d = new Date(date + "T12:00:00"); d.setDate(d.getDate() + dir);
+    setDate(d.toISOString().split("T")[0]);
+  };
+
+  const last7 = (() => { const d = []; for (let i = 6; i >= 0; i--) { const x = new Date(); x.setDate(x.getDate() - i); d.push(x.toISOString().split("T")[0]); } return d; })();
+  const last7Data = last7.map(ds => {
+    const dd = allDays[ds] || defDay();
+    return { date: ds, calories: dd.meals.reduce((s, m) => s + (m.calories || 0), 0), protein: dd.meals.reduce((s, m) => s + (m.protein || 0), 0), burned: dd.workouts.reduce((s, w) => s + (w.burned || 0), 0), workoutMin: dd.workouts.reduce((s, w) => s + (w.duration || 0), 0) };
+  });
+
+  const DateNav = () => (
+    <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 16, marginBottom: 18 }}>
+      <div onClick={() => shiftDate(-1)} style={{ cursor: "pointer", padding: 6 }}><Ic d={P.arrowL} color="var(--text2)" size={18} /></div>
+      <div style={{ textAlign: "center" }}>
+        <div style={{ fontSize: 16, fontWeight: 700 }}>{dayLabel(date)}</div>
+        {date === todayStr() && <div style={{ fontSize: 10, color: "var(--accent)", fontWeight: 600, letterSpacing: 1, textTransform: "uppercase" }}>Today</div>}
+      </div>
+      <div onClick={() => shiftDate(1)} style={{ cursor: "pointer", padding: 6, opacity: date >= todayStr() ? 0.3 : 1, pointerEvents: date >= todayStr() ? "none" : "auto" }}><Ic d={P.arrowR} color="var(--text2)" size={18} /></div>
+    </div>
+  );
+
+  // ─── Metric card for body tab ───
+  const MetricRow = ({ label, value, unit, prev, higherIsBetter = true }) => (
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "10px 0", borderBottom: "1px solid var(--border)" }}>
+      <span style={{ fontSize: 13, color: "var(--text2)" }}>{label}</span>
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <span style={{ fontSize: 15, fontWeight: 700 }}>{value != null ? fmt1(value) : "—"}{unit && <span style={{ fontSize: 11, color: "var(--text3)", marginLeft: 2 }}>{unit}</span>}</span>
+        {prev != null && value != null && (() => {
+          const diff = value - prev;
+          if (Math.abs(diff) < 0.05) return null;
+          const good = higherIsBetter ? diff > 0 : diff < 0;
+          return <span style={{ fontSize: 10, fontWeight: 600, color: good ? "var(--green)" : "var(--red)" }}>{diff > 0 ? "+" : ""}{diff.toFixed(1)}</span>;
+        })()}
+      </div>
+    </div>
+  );
+
+  // ═══ DASHBOARD ═══
+  const Dashboard = () => (
+    <div>
+      <DateNav />
+      <EnergyBalance caloriesIn={totalCals} caloriesBurned={totalBurned} bmr={bmr} />
+      <Card>
+        <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 12 }}>Macros</div>
+        <div style={{ display: "flex", gap: 4 }}>
+          <MacroRing label="Calories" value={totalCals} goal={goals.calories} color="var(--accent)" unit="kcal" />
+          <MacroRing label="Protein" value={totalP} goal={goals.protein} color="var(--green)" />
+          <MacroRing label="Carbs" value={totalC} goal={goals.carbs} color="var(--orange)" />
+          <MacroRing label="Fat" value={totalF} goal={goals.fat} color="var(--purple)" />
+        </div>
+      </Card>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+        <Card style={{ padding: 14 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}><Ic d={P.food} size={14} /><span style={{ fontSize: 11, color: "var(--text2)", fontWeight: 600 }}>Meals</span></div>
+          <div style={{ fontSize: 24, fontWeight: 800 }}>{dayData.meals.length}</div>
+        </Card>
+        <Card style={{ padding: 14 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6 }}><Ic d={P.bolt} size={14} color="var(--orange)" /><span style={{ fontSize: 11, color: "var(--text2)", fontWeight: 600 }}>Active Min</span></div>
+          <div style={{ fontSize: 24, fontWeight: 800 }}>{totalMin}</div>
+        </Card>
+      </div>
+      {latestScan && (
+        <Card style={{ background: "linear-gradient(135deg, var(--card) 0%, rgba(79,195,247,0.06) 100%)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
+            <Ic d={P.body} size={16} color="var(--accent)" />
+            <span style={{ fontWeight: 700, fontSize: 13 }}>Latest InBody</span>
+            <span style={{ fontSize: 10, color: "var(--text3)", marginLeft: "auto" }}>{new Date(latestScan.date + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" })}</span>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+            {[
+              { l: "Weight", v: latestScan.data.weight, u: "lbs" },
+              { l: "Body Fat", v: latestScan.data.body_fat_pct, u: "%" },
+              { l: "Muscle", v: latestScan.data.skeletal_muscle_mass, u: "lbs" },
+            ].map(m => (
+              <div key={m.l} style={{ textAlign: "center" }}>
+                <div style={{ fontSize: 18, fontWeight: 800, color: "var(--accent)" }}>{m.v != null ? fmt1(m.v) : "—"}</div>
+                <div style={{ fontSize: 10, color: "var(--text3)" }}>{m.l} ({m.u})</div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+      {dayData.supplements.length > 0 && (
+        <Card>
+          <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 10, display: "flex", alignItems: "center", gap: 6 }}><Ic d={P.pill} size={14} color="var(--accent2)" /> Supplements</div>
+          {dayData.supplements.map(s => <div key={s.id} style={{ fontSize: 13, color: "var(--text2)", marginBottom: 4 }}>&#10003; {s.name}{s.dose ? ` — ${s.dose}` : ""}</div>)}
+        </Card>
+      )}
+      <Card>
+        <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 10 }}>Recent Activity</div>
+        {dayData.meals.length === 0 && dayData.workouts.length === 0 && <div style={{ fontSize: 13, color: "var(--text3)", textAlign: "center", padding: 20 }}>Nothing logged yet today</div>}
+        {[...dayData.meals.map(m => ({ ...m, _t: "meal" })), ...dayData.workouts.map(w => ({ ...w, _t: "work" }))].slice(-5).reverse().map(it => (
+          <div key={it.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
+            <div style={{ width: 32, height: 32, borderRadius: 8, display: "flex", alignItems: "center", justifyContent: "center", background: it._t === "meal" ? "var(--glow)" : "rgba(255,167,38,0.12)" }}>
+              <Ic d={it._t === "meal" ? P.food : P.bolt} size={14} color={it._t === "meal" ? "var(--accent)" : "var(--orange)"} />
+            </div>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 13, fontWeight: 600 }}>{it.name}</div>
+              <div style={{ fontSize: 11, color: "var(--text3)" }}>{it._t === "meal" ? `${fmt(it.calories)} cal` : `${it.duration} min · ${fmt(it.burned)} cal burned`}</div>
+            </div>
+            <div style={{ fontSize: 11, color: "var(--text3)" }}>{it.time}</div>
+          </div>
+        ))}
+      </Card>
+    </div>
+  );
+
+  // ═══ NUTRITION ═══
+  const NutritionTab = () => (
+    <div>
+      <DateNav />
+      <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+        <Btn onClick={() => setMealModal(true)} style={{ flex: 1 }}><Ic d={P.sparkle} size={15} color="#0a1628" /> Log Meal</Btn>
+        <Btn onClick={() => setSuppModal(true)} variant="ghost" style={{ flex: 1 }}><Ic d={P.pill} size={15} color="var(--accent)" /> Supplement</Btn>
+      </div>
+      <Card><div style={{ display: "flex", gap: 4 }}><MacroRing label="Calories" value={totalCals} goal={goals.calories} color="var(--accent)" unit="kcal" /><MacroRing label="Protein" value={totalP} goal={goals.protein} color="var(--green)" /><MacroRing label="Carbs" value={totalC} goal={goals.carbs} color="var(--orange)" /><MacroRing label="Fat" value={totalF} goal={goals.fat} color="var(--purple)" /></div></Card>
+      <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 10 }}>Meals</div>
+      {dayData.meals.length === 0 && <Card style={{ textAlign: "center", color: "var(--text3)", fontSize: 13, padding: 28 }}>No meals logged. Tap "Log Meal" to start.</Card>}
+      {dayData.meals.map(m => (
+        <Card key={m.id} style={{ padding: 14 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start" }}>
+            <div>
+              <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 2 }}>{m.name}</div>
+              {m.serving && <div style={{ fontSize: 11, color: "var(--text3)", marginBottom: 6 }}>{m.serving}</div>}
+              <div style={{ display: "flex", gap: 12, fontSize: 12 }}>
+                <span style={{ color: "var(--accent)" }}>{fmt(m.calories)} cal</span>
+                <span style={{ color: "var(--green)" }}>P {fmt(m.protein)}g</span>
+                <span style={{ color: "var(--orange)" }}>C {fmt(m.carbs)}g</span>
+                <span style={{ color: "var(--purple)" }}>F {fmt(m.fat)}g</span>
+              </div>
+            </div>
+            <div onClick={() => persist({ ...dayData, meals: dayData.meals.filter(x => x.id !== m.id) })} style={{ cursor: "pointer", padding: 4 }}><Ic d={P.trash} size={14} color="var(--text3)" /></div>
+          </div>
+        </Card>
+      ))}
+      {dayData.supplements.length > 0 && (<>
+        <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 10, marginTop: 8 }}>Supplements</div>
+        {dayData.supplements.map(s => (
+          <Card key={s.id} style={{ padding: 12, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <div><div style={{ fontWeight: 600, fontSize: 13 }}>{s.name}</div>{s.dose && <div style={{ fontSize: 11, color: "var(--text3)" }}>{s.dose}</div>}</div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <span style={{ fontSize: 11, color: "var(--text3)" }}>{s.time}</span>
+              <div onClick={() => persist({ ...dayData, supplements: dayData.supplements.filter(x => x.id !== s.id) })} style={{ cursor: "pointer", padding: 4 }}><Ic d={P.trash} size={14} color="var(--text3)" /></div>
+            </div>
+          </Card>
+        ))}
+      </>)}
+      <Modal open={mealModal} onClose={() => { setMealModal(false); setFoodQuery(""); setMealResult(null); }} title="Log Meal">
+        <div style={{ marginBottom: 14 }}>
+          <div style={{ fontSize: 12, color: "var(--text2)", marginBottom: 8, display: "flex", alignItems: "center", gap: 5 }}><Ic d={P.sparkle} size={13} color="var(--accent)" /> AI-powered — describe what you ate</div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <Inp value={foodQuery} onChange={setFoodQuery} placeholder='"2 eggs and toast with butter"' onKeyDown={e => e.key === "Enter" && handleLookup()} style={{ flex: 1 }} />
+            <Btn onClick={handleLookup} disabled={lookingUp || !foodQuery.trim()}>{lookingUp ? "..." : "Look up"}</Btn>
+          </div>
+        </div>
+        {lookingUp && <div className="shimmer" style={{ height: 80, borderRadius: 12, marginBottom: 14 }} />}
+        {mealResult && !mealResult.error && (
+          <Card style={{ background: "var(--card2)", border: "1px solid rgba(79,195,247,0.2)" }}>
+            <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 2 }}>{mealResult.name}</div>
+            {mealResult.serving && <div style={{ fontSize: 11, color: "var(--text3)", marginBottom: 10 }}>{mealResult.serving}</div>}
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr 1fr", gap: 8, marginBottom: 14 }}>
+              {[{ l: "Calories", v: mealResult.calories, c: "var(--accent)" }, { l: "Protein", v: mealResult.protein, c: "var(--green)" }, { l: "Carbs", v: mealResult.carbs, c: "var(--orange)" }, { l: "Fat", v: mealResult.fat, c: "var(--purple)" }].map(x => (
+                <div key={x.l} style={{ textAlign: "center" }}><div style={{ fontSize: 18, fontWeight: 800, color: x.c }}>{fmt(x.v)}</div><div style={{ fontSize: 10, color: "var(--text3)" }}>{x.l}</div></div>
+              ))}
+            </div>
+            <Btn onClick={addMeal} style={{ width: "100%" }}><Ic d={P.check} size={15} color="#0a1628" /> Add Meal</Btn>
+          </Card>
+        )}
+        {mealResult?.error && !mealResult?.noKey && <Card style={{ background: "rgba(239,83,80,0.08)", border: "1px solid rgba(239,83,80,0.2)" }}><div style={{ fontSize: 13, color: "var(--red)", textAlign: "center" }}>Couldn't look that up. Try rephrasing.</div></Card>}
+        {mealResult?.noKey && <Card style={{ background: "rgba(239,83,80,0.08)", border: "1px solid rgba(239,83,80,0.2)" }}><div style={{ fontSize: 13, color: "var(--red)", textAlign: "center" }}>No API key set. Tap the gear icon in the header to add your Anthropic API key.</div></Card>}
+      </Modal>
+      <Modal open={suppModal} onClose={() => { setSuppModal(false); setSuppName(""); setSuppDose(""); }} title="Log Supplement">
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <Inp value={suppName} onChange={setSuppName} placeholder="Supplement name (e.g. Creatine)" />
+          <Inp value={suppDose} onChange={setSuppDose} placeholder="Dose (e.g. 5g)" />
+          <Btn onClick={addSupplement} disabled={!suppName.trim()} style={{ width: "100%", marginTop: 6 }}><Ic d={P.check} size={15} color="#0a1628" /> Add</Btn>
+        </div>
+      </Modal>
+    </div>
+  );
+
+  // ═══ WORKOUTS ═══
+  const WorkoutsTab = () => (
+    <div>
+      <DateNav />
+      <Btn onClick={() => setWorkModal(true)} style={{ width: "100%", marginBottom: 16 }}><Ic d={P.bolt} size={15} color="#0a1628" /> Log Workout</Btn>
+      {dayData.workouts.length > 0 && (
+        <Card style={{ display: "flex", gap: 20, justifyContent: "center", padding: 14 }}>
+          {[{ v: totalMin, l: "minutes", c: "var(--orange)" }, { v: fmt(totalBurned), l: "cal burned", c: "var(--red)" }, { v: dayData.workouts.length, l: "sessions", c: "var(--accent)" }].map((x, i) => (
+            <React.Fragment key={x.l}>
+              {i > 0 && <div style={{ width: 1, background: "var(--border)" }} />}
+              <div style={{ textAlign: "center" }}><div style={{ fontSize: 22, fontWeight: 800, color: x.c }}>{x.v}</div><div style={{ fontSize: 11, color: "var(--text2)" }}>{x.l}</div></div>
+            </React.Fragment>
+          ))}
+        </Card>
+      )}
+      {dayData.workouts.length === 0 && <Card style={{ textAlign: "center", color: "var(--text3)", fontSize: 13, padding: 28 }}>No workouts logged yet.</Card>}
+      {dayData.workouts.map(w => (
+        <Card key={w.id} style={{ padding: 14 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start" }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 4 }}>{w.name}</div>
+              <div style={{ display: "flex", gap: 14, fontSize: 12, color: "var(--text2)", marginBottom: w.notes ? 8 : 0 }}>
+                <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Ic d={P.clock} size={12} color="var(--text3)" /> {w.duration} min</span>
+                <span style={{ display: "flex", alignItems: "center", gap: 4 }}><Ic d={P.fire} size={12} color="var(--orange)" /> {fmt(w.burned)} cal</span>
+              </div>
+              {w.notes && <div style={{ fontSize: 12, color: "var(--text2)", fontStyle: "italic", padding: "8px 10px", background: "var(--glow2)", borderRadius: 8 }}>{w.notes}</div>}
+            </div>
+            <div onClick={() => persist({ ...dayData, workouts: dayData.workouts.filter(x => x.id !== w.id) })} style={{ cursor: "pointer", padding: 4 }}><Ic d={P.trash} size={14} color="var(--text3)" /></div>
+          </div>
+        </Card>
+      ))}
+      <Modal open={workModal} onClose={() => { setWorkModal(false); setExName(""); setExDuration(""); setExNotes(""); }} title="Log Workout">
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <Inp value={exName} onChange={setExName} placeholder="Exercise (e.g. Running, Weightlifting)" />
+          <Inp value={exDuration} onChange={setExDuration} placeholder="Duration in minutes" type="number" />
+          <TArea value={exNotes} onChange={setExNotes} placeholder="Notes (how you felt, what you focused on...)" />
+          {exName && exDuration && <div style={{ fontSize: 12, color: "var(--orange)", display: "flex", alignItems: "center", gap: 5 }}><Ic d={P.fire} size={13} color="var(--orange)" /> Est. burn: ~{estimateBurn(exName, parseInt(exDuration) || 0)} cal</div>}
+          <Btn onClick={addWorkout} disabled={!exName.trim() || !exDuration} style={{ width: "100%", marginTop: 4 }}><Ic d={P.check} size={15} color="#0a1628" /> Log Workout</Btn>
+        </div>
+      </Modal>
+    </div>
+  );
+
+  // ═══ BODY (InBody) ═══
+  const BodyTab = () => {
+    const detail = scanDetailIdx != null ? scans[scanDetailIdx] : null;
+    return (
+    <div>
+      <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 4 }}>Body Composition</div>
+      <div style={{ fontSize: 12, color: "var(--text3)", marginBottom: 18 }}>InBody scan tracking</div>
+
+      <Btn onClick={() => setScanModal(true)} style={{ width: "100%", marginBottom: 16 }}>
+        <Ic d={P.camera} size={15} color="#0a1628" /> Scan InBody Report
+      </Btn>
+
+      {latestScan && (
+        <Card style={{ background: "linear-gradient(135deg, var(--card) 0%, rgba(79,195,247,0.06) 100%)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
+            <Ic d={P.body} size={16} color="var(--accent)" />
+            <span style={{ fontWeight: 700, fontSize: 14 }}>Latest Scan</span>
+            <span style={{ fontSize: 10, color: "var(--text3)", marginLeft: "auto" }}>{new Date(latestScan.date + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</span>
+          </div>
+          <MetricRow label="Weight" value={latestScan.data.weight} unit=" lbs" prev={prevScan?.data?.weight} higherIsBetter={false} />
+          <MetricRow label="Skeletal Muscle" value={latestScan.data.skeletal_muscle_mass} unit=" lbs" prev={prevScan?.data?.skeletal_muscle_mass} />
+          <MetricRow label="Body Fat Mass" value={latestScan.data.body_fat_mass} unit=" lbs" prev={prevScan?.data?.body_fat_mass} higherIsBetter={false} />
+          <MetricRow label="Body Fat %" value={latestScan.data.body_fat_pct} unit="%" prev={prevScan?.data?.body_fat_pct} higherIsBetter={false} />
+          <MetricRow label="BMI" value={latestScan.data.bmi} unit="" prev={prevScan?.data?.bmi} higherIsBetter={false} />
+          <MetricRow label="BMR" value={latestScan.data.bmr} unit=" kcal" prev={prevScan?.data?.bmr} />
+          <MetricRow label="Visceral Fat" value={latestScan.data.visceral_fat} unit="" prev={prevScan?.data?.visceral_fat} higherIsBetter={false} />
+          <MetricRow label="Total Body Water" value={latestScan.data.total_body_water} unit=" lbs" prev={prevScan?.data?.total_body_water} />
+          {latestScan.data.score != null && <MetricRow label="InBody Score" value={latestScan.data.score} unit="" prev={prevScan?.data?.score} />}
+        </Card>
+      )}
+
+      {scans.length >= 2 && (
+        <Card>
+          <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 12 }}>Trends</div>
+          <BarChart label="Body Fat %" color="var(--orange)" data={scans.slice(-8).map(s => ({ v: s.data.body_fat_pct || 0, label: new Date(s.date + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" }).replace(" ", "\n") }))} />
+          <div style={{ height: 16 }} />
+          <BarChart label="Skeletal Muscle (lbs)" color="var(--green)" data={scans.slice(-8).map(s => ({ v: s.data.skeletal_muscle_mass || 0, label: new Date(s.date + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" }).replace(" ", "\n") }))} />
+          <div style={{ height: 16 }} />
+          <BarChart label="Weight (lbs)" color="var(--accent)" data={scans.slice(-8).map(s => ({ v: s.data.weight || 0, label: new Date(s.date + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" }).replace(" ", "\n") }))} />
+        </Card>
+      )}
+
+      {scans.length > 0 && (
+        <>
+          <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 10 }}>Scan History</div>
+          {[...scans].reverse().map((s, ri) => {
+            const idx = scans.length - 1 - ri;
+            return (
+            <Card key={s.id} style={{ padding: 14, cursor: "pointer" }} onClick={() => setScanDetailIdx(idx)}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>{new Date(s.date + "T12:00:00").toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}</div>
+                  <div style={{ fontSize: 12, color: "var(--text3)", marginTop: 2 }}>
+                    {s.data.weight != null ? `${fmt1(s.data.weight)} lbs` : ""} · {s.data.body_fat_pct != null ? `${fmt1(s.data.body_fat_pct)}% BF` : ""}
+                  </div>
+                </div>
+                <Ic d={P.arrowR} size={16} color="var(--text3)" />
+              </div>
+            </Card>
+          );})}
+        </>
+      )}
+
+      {scans.length === 0 && <Card style={{ textAlign: "center", color: "var(--text3)", fontSize: 13, padding: 28 }}>No scans yet. Upload your first InBody report!</Card>}
+
+      <Modal open={scanModal} onClose={() => { setScanModal(false); setScanResult(null); }} title="Scan InBody Report">
+        <div style={{ marginBottom: 14 }}>
+          <div style={{ fontSize: 12, color: "var(--text2)", marginBottom: 12, display: "flex", alignItems: "center", gap: 5 }}>
+            <Ic d={P.sparkle} size={13} color="var(--accent)" /> Take a photo or upload your InBody printout — AI extracts all metrics
+          </div>
+          <input ref={fileInputRef} type="file" accept="image/*" capture="environment" onChange={handleScanUpload}
+            style={{ display: "none" }} />
+          <div style={{ display: "flex", gap: 8 }}>
+            <Btn onClick={() => fileInputRef.current?.click()} variant="ghost" style={{ flex: 1 }} disabled={scanAnalyzing}>
+              <Ic d={P.camera} size={15} color="var(--accent)" /> {scanAnalyzing ? "Analyzing..." : "Take Photo"}
+            </Btn>
+            <Btn onClick={() => { fileInputRef.current?.removeAttribute("capture"); fileInputRef.current?.click(); setTimeout(() => fileInputRef.current?.setAttribute("capture", "environment"), 100); }} variant="ghost" style={{ flex: 1 }} disabled={scanAnalyzing}>
+              <Ic d={P.upload} size={15} color="var(--accent)" /> Upload
+            </Btn>
+          </div>
+        </div>
+        {scanAnalyzing && (<div><div className="shimmer" style={{ height: 20, borderRadius: 8, marginBottom: 8 }} /><div className="shimmer" style={{ height: 20, borderRadius: 8, marginBottom: 8, width: "80%" }} /><div className="shimmer" style={{ height: 20, borderRadius: 8, width: "60%" }} /></div>)}
+        {scanResult && !scanResult.error && (
+          <Card style={{ background: "var(--card2)", border: "1px solid rgba(79,195,247,0.2)" }}>
+            <div style={{ fontWeight: 700, fontSize: 15, marginBottom: 10, display: "flex", alignItems: "center", gap: 6 }}><Ic d={P.check} size={16} color="var(--green)" /> Scan Analyzed</div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginBottom: 14 }}>
+              {[
+                { l: "Weight", v: scanResult.weight, u: "lbs" },
+                { l: "Body Fat", v: scanResult.body_fat_pct, u: "%" },
+                { l: "Muscle", v: scanResult.skeletal_muscle_mass, u: "lbs" },
+                { l: "BMR", v: scanResult.bmr, u: "kcal" },
+                { l: "BMI", v: scanResult.bmi, u: "" },
+                { l: "Visceral Fat", v: scanResult.visceral_fat, u: "" },
+              ].filter(x => x.v != null).map(x => (
+                <div key={x.l} style={{ padding: "8px 10px", background: "var(--glow2)", borderRadius: 8 }}>
+                  <div style={{ fontSize: 10, color: "var(--text3)", marginBottom: 2 }}>{x.l}</div>
+                  <div style={{ fontSize: 16, fontWeight: 700 }}>{fmt1(x.v)} <span style={{ fontSize: 10, color: "var(--text3)" }}>{x.u}</span></div>
+                </div>
+              ))}
+            </div>
+            <Btn onClick={saveScan} style={{ width: "100%" }}><Ic d={P.check} size={15} color="#0a1628" /> Save Scan</Btn>
+          </Card>
+        )}
+        {scanResult?.error && <Card style={{ background: "rgba(239,83,80,0.08)", border: "1px solid rgba(239,83,80,0.2)" }}><div style={{ fontSize: 13, color: "var(--red)", textAlign: "center" }}>Couldn't read the scan. Try a clearer photo with all metrics visible.</div></Card>}
+      </Modal>
+
+      <Modal open={detail != null} onClose={() => setScanDetailIdx(null)} title={detail ? `Scan — ${new Date(detail.date + "T12:00:00").toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}` : ""}>
+        {detail && (<div>
+          <MetricRow label="Weight" value={detail.data.weight} unit=" lbs" />
+          <MetricRow label="Skeletal Muscle" value={detail.data.skeletal_muscle_mass} unit=" lbs" />
+          <MetricRow label="Body Fat Mass" value={detail.data.body_fat_mass} unit=" lbs" />
+          <MetricRow label="Body Fat %" value={detail.data.body_fat_pct} unit="%" />
+          <MetricRow label="BMI" value={detail.data.bmi} unit="" />
+          <MetricRow label="BMR" value={detail.data.bmr} unit=" kcal" />
+          <MetricRow label="Visceral Fat" value={detail.data.visceral_fat} unit="" />
+          <MetricRow label="Total Body Water" value={detail.data.total_body_water} unit=" lbs" />
+          <MetricRow label="Protein Mass" value={detail.data.protein_mass} unit=" lbs" />
+          <MetricRow label="Mineral Mass" value={detail.data.mineral_mass} unit=" lbs" />
+          {detail.data.ecw_ratio != null && <MetricRow label="ECW Ratio" value={detail.data.ecw_ratio} unit="" />}
+          {detail.data.score != null && <MetricRow label="InBody Score" value={detail.data.score} unit="" />}
+          {detail.data.segmental_lean && (<>
+            <div style={{ fontSize: 13, fontWeight: 700, marginTop: 14, marginBottom: 8 }}>Segmental Lean (lbs)</div>
+            {Object.entries(detail.data.segmental_lean).filter(([, v]) => v != null).map(([k, v]) => (
+              <MetricRow key={k} label={k.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase())} value={v} unit=" lbs" />
+            ))}
+          </>)}
+          <div style={{ marginTop: 16 }}><Btn onClick={() => removeScan(detail.id)} variant="danger" style={{ width: "100%" }}><Ic d={P.trash} size={14} color="var(--red)" /> Delete Scan</Btn></div>
+        </div>)}
+      </Modal>
+    </div>
+  );};
+
+  // ═══ PROGRESS ═══
+  const ProgressTab = () => (
+    <div>
+      <div style={{ fontSize: 18, fontWeight: 800, marginBottom: 4 }}>7-Day Overview</div>
+      <div style={{ fontSize: 12, color: "var(--text3)", marginBottom: 18 }}>Your trends at a glance</div>
+      <Card><BarChart label="Calories Consumed" color="var(--accent)" data={last7Data.map(d => ({ v: d.calories, label: shortDay(d.date) }))} /></Card>
+      <Card><BarChart label="Protein (g)" color="var(--green)" data={last7Data.map(d => ({ v: d.protein, label: shortDay(d.date) }))} /></Card>
+      <Card><BarChart label="Calories Burned" color="var(--orange)" data={last7Data.map(d => ({ v: d.burned, label: shortDay(d.date) }))} /></Card>
+      <Card><BarChart label="Active Minutes" color="var(--accent2)" data={last7Data.map(d => ({ v: d.workoutMin, label: shortDay(d.date) }))} /></Card>
+      <Card>
+        <div style={{ fontSize: 12, color: "var(--text2)", marginBottom: 8, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}><Ic d={P.fire} size={13} color="var(--orange)" /> Net Energy Balance</div>
+        <div style={{ display: "flex", alignItems: "flex-end", gap: 4, height: 90 }}>
+          {last7Data.map((d, i) => {
+            const net = d.calories - d.burned;
+            const absMax = Math.max(...last7Data.map(x => Math.abs(x.calories - x.burned)), 1);
+            const h = Math.max(Math.abs(net) / absMax * 60, 3);
+            return (
+              <div key={i} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center" }}>
+                <div style={{ fontSize: 9, color: "var(--text3)", marginBottom: 3, fontFamily: "'JetBrains Mono',monospace" }}>{net !== 0 ? (net > 0 ? "+" : "") + fmt(net) : ""}</div>
+                <div style={{ width: "100%", maxWidth: 28, borderRadius: 5, height: h, background: net >= 0 ? "var(--green)" : "var(--red)", opacity: .8, transition: "height .5s ease" }} />
+                <div style={{ fontSize: 9, color: "var(--text3)", marginTop: 4 }}>{shortDay(d.date)}</div>
+              </div>
+            );
+          })}
+        </div>
+      </Card>
+      <Card>
+        <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 10 }}>Activity Streak</div>
+        <div style={{ display: "flex", gap: 6, justifyContent: "center" }}>
+          {last7.map((ds, i) => {
+            const dd = allDays[ds] || defDay();
+            const active = dd.meals.length > 0 || dd.workouts.length > 0;
+            return <div key={i} style={{ width: 36, height: 36, borderRadius: 10, display: "flex", alignItems: "center", justifyContent: "center", background: active ? "var(--accent)" : "var(--card2)", color: active ? "#0a1628" : "var(--text3)", fontSize: 11, fontWeight: 700 }}>{shortDay(ds)}</div>;
+          })}
+        </div>
+      </Card>
+    </div>
+  );
+
+  const tabs = { dashboard: Dashboard, nutrition: NutritionTab, workouts: WorkoutsTab, body: BodyTab, progress: ProgressTab };
+  const renderTab = tabs[tab];
+  const navItems = [
+    { k: "dashboard", icon: P.home, label: "Home" },
+    { k: "nutrition", icon: P.food, label: "Food" },
+    { k: "workouts", icon: P.bolt, label: "Workout" },
+    { k: "body", icon: P.body, label: "Body" },
+    { k: "progress", icon: P.chart, label: "Progress" },
+  ];
+
+  return (
+    <>
+      <style>{CSS}</style>
+      <div style={{ background: "var(--bg)", minHeight: "100vh", maxWidth: 480, margin: "0 auto", fontFamily: "'Outfit',sans-serif", color: "var(--text)", position: "relative", paddingBottom: 80 }}>
+        <div style={{ padding: "18px 20px 12px", display: "flex", alignItems: "center", justifyContent: "space-between", borderBottom: "1px solid var(--border)", background: "linear-gradient(180deg, rgba(79,195,247,0.04) 0%, transparent 100%)" }}>
+          <div style={{ fontSize: 20, fontWeight: 800, letterSpacing: -0.5 }}><span style={{ color: "var(--accent)" }}>Fuel</span>Track</div>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <div style={{ fontSize: 11, color: "var(--text3)", fontFamily: "'JetBrains Mono',monospace" }}>{new Date().toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</div>
+            <div onClick={() => setSettingsModal(true)} style={{ cursor: "pointer", padding: 4 }}><Ic d={P.gear} size={16} color="var(--text3)" /></div>
+          </div>
+        </div>
+        <div style={{ padding: "16px 16px 0" }}>
+          {loading ? <div style={{ textAlign: "center", padding: 60, color: "var(--text3)" }}><div style={{ animation: "pulse 1.2s infinite", fontSize: 14 }}>Loading...</div></div> : renderTab()}
+        </div>
+        <div style={{ position: "fixed", bottom: 0, left: "50%", transform: "translateX(-50%)", width: "100%", maxWidth: 480, background: "linear-gradient(180deg, transparent, var(--bg) 20%)", padding: "12px 10px 20px" }}>
+          <div style={{ display: "flex", background: "var(--card)", borderRadius: 16, border: "1px solid var(--border)", padding: 3 }}>
+            {navItems.map(t => (
+              <div key={t.k} onClick={() => setTab(t.k)} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 2, padding: "7px 0", borderRadius: 12, cursor: "pointer", background: tab === t.k ? "var(--glow)" : "transparent", transition: "all .2s" }}>
+                <Ic d={t.icon} size={17} color={tab === t.k ? "var(--accent)" : "var(--text3)"} />
+                <span style={{ fontSize: 9, fontWeight: tab === t.k ? 700 : 500, color: tab === t.k ? "var(--accent)" : "var(--text3)" }}>{t.label}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+      <Modal open={settingsModal} onClose={() => setSettingsModal(false)} title="Settings">
+        <div style={{ marginBottom: 14 }}>
+          <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>Anthropic API Key</div>
+          <div style={{ fontSize: 11, color: "var(--text3)", marginBottom: 10 }}>Required for AI meal lookup and InBody scan reading. Get one at console.anthropic.com</div>
+          <Inp value={apiKeyInput} onChange={setApiKeyInput} placeholder="sk-ant-..." type="password" />
+          <Btn onClick={() => { setApiKey(apiKeyInput); setSettingsModal(false); }} style={{ width: "100%", marginTop: 10 }}><Ic d={P.check} size={15} color="#0a1628" /> Save</Btn>
+        </div>
+      </Modal>
+    </>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<FuelTrack />);
+</script>
+</body>
+</html>
